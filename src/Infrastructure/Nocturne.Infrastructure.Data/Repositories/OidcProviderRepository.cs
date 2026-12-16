@@ -65,12 +65,19 @@ public class OidcProviderRepository : IOidcProviderRepository
     }
 
     /// <inheritdoc/>
-    public virtual async Task<OidcProviderRecord?> FindByIssuerAsync(string issuerUrl, CancellationToken ct)
+    public virtual async Task<Guid> FindOrCreateByIssuerAsync(NewOidcProvider provider, CancellationToken ct)
     {
-        var normalized = OidcIssuer.Stored(issuerUrl);
-        await using var lease = await OpenAsync(ct);
-        var provider = await Providers(lease.Context).FirstOrDefaultAsync(p => p.IssuerUrl == normalized, ct);
-        return provider is null ? null : ToRecord(provider);
+        if (_unit is null)
+            throw new InvalidOperationException("Only a unit's transaction holds the sync lock until the new row commits.");
+
+        var issuer = OidcIssuer.Stored(provider.IssuerUrl);
+        // Stryker disable once Statement : the lock is a no-op on SQLite; TenantServiceProvisionOidcProviderPostgresTests pins it on PostgreSQL, which this project's mutate run does not reach
+        await _unit.Context.LockOidcConfigSyncAsync(ct);
+        var existing = await _unit.Context.OidcProviders
+            .Where(p => p.IssuerUrl == issuer)
+            .Select(p => (Guid?)p.Id)
+            .FirstOrDefaultAsync(ct);
+        return existing ?? await CreateAsync(provider with { IssuerUrl = issuer }, ct);
     }
 
     /// <inheritdoc/>
