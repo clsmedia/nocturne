@@ -114,6 +114,18 @@ public class ProfileWriteServicePublishTests
     }
 
     [Fact]
+    public async Task ACreate_ReportsTheStoresTheWriteRefusedBecauseAUserDeletedThem()
+    {
+        _decomposer
+            .Setup(d => d.DecomposeBatchAsync(It.IsAny<IReadOnlyList<Profile>>(), It.IsAny<WriteOrigin>(), It.IsAny<RemoteControlStamp>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new InvalidatingDecomposition<Profile> { SkippedDeleted = 2 });
+
+        var written = await Service().CreateProfilesAsync([Document()]);
+
+        written.SkippedDeleted.Should().Be(2);
+    }
+
+    [Fact]
     public async Task ACreate_WritesThroughTheCreateRule_AsReceived_AndNotTheReplaceRule()
     {
         await Service().CreateProfilesAsync([Document()]);

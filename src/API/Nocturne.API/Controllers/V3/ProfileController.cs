@@ -196,16 +196,21 @@ public class ProfileController : BaseV3Controller<Profile>
     }
 
     /// <summary>
-    /// Create new profiles with V3 format and deduplication support
+    /// Create new profiles with V3 format and deduplication support. A single document whose identifier
+    /// (<c>identifier</c>, else <c>_id</c>) names a stored profile replaces it, as a PUT does: the stores it
+    /// no longer carries are deleted, and the answer is 200 with <c>isDeduplication</c>.
     /// </summary>
     /// <param name="profileData">Profile data to create (single object or array)</param>
     /// <param name="cancellationToken">Cancellation token</param>
     /// <returns>The <see cref="V3CreateResponse"/> for one document; the created profiles for an array.</returns>
+    /// <response code="200">The document replaced the stored profile its identifier names, or names a deleted one.</response>
+    /// <response code="400">The document changes a field the client may not modify of the profile it replaces.</response>
     [HttpPost]
     [Authorize]
     [RequireScope(Scope.TherapyReadWrite)]
     [NightscoutEndpoint("/api/v3/profile")]
     [ProducesResponseType(typeof(V3CreateResponse), 201)]
+    [ProducesResponseType(typeof(V3CreateResponse), 200)]
     [ProducesResponseType(typeof(V3ErrorResponse), 400)]
     [ProducesResponseType(500)]
     [ErrorEnvelope]
@@ -232,6 +237,11 @@ public class ProfileController : BaseV3Controller<Profile>
             ProcessProfileForCreation(profile);
         }
 
+        if (profileData.ValueKind == JsonValueKind.Object
+            && profiles is [{ IsValid: not false } sent]
+            && await DeduplicateAsync(profileData, sent, cancellationToken) is { } answer)
+            return answer;
+
         var createdProfiles = await _writeService.CreateProfilesAsync(
             profiles,
             cancellationToken
@@ -247,8 +257,36 @@ public class ProfileController : BaseV3Controller<Profile>
         if (createdProfiles.Invalidated is [var invalidated])
             return V3Deduplicated(invalidated.Id, srvModified: null);
 
+        // NIGHTSCOUT-COMPAT: Nightscout 15.0.9 replaces a deleted document and so brings it back. A document its
+        // user deleted is not brought back here (the same rule as the socket's dbAdd): the write is refused, and
+        // the answer is the deduplication Nightscout gives.
         var created = createdProfiles.First();
+        if (createdProfiles.SkippedDeleted > 0)
+            return V3Deduplicated(created.Id, srvModified: null);
+
         return V3Created(nameof(GetProfileById), created.Id);
+    }
+
+    /// <summary>
+    /// The answer to a create whose <paramref name="sent"/> identifier names a stored profile: the PUT's refusal
+    /// of a change to a field the client may not modify, else the replace a PUT makes, answered as a
+    /// deduplication. Null when the identifier names no profile, and the create goes on.
+    /// </summary>
+    private async Task<ActionResult?> DeduplicateAsync(JsonElement body, Profile sent, CancellationToken ct)
+    {
+        var id = sent.Id!;
+        if (await _projectionService.GetProfileByIdAsync(id, ct) is not { } stored)
+            return null;
+
+        if (UnwrittenUpdateAnswer(
+                V3Collection.Profile, body, ToV3Document(stored, stored.Id), id, replace: true, deduplication: true) is { } refused)
+            return refused;
+
+        _documentProcessingService.PurifyDocument(sent);
+        await _writeService.UpdateProfileAsync(id, sent, ct);
+        var current = await _projectionService.GetProfileByIdAsync(id, ct) ?? stored;
+
+        return V3Deduplicated(stored.Id, current.SrvModified);
     }
 
     /// <summary>
@@ -394,15 +432,31 @@ public class ProfileController : BaseV3Controller<Profile>
     }
 
     /// <summary>
+    /// A profile as its client sent it, keyed on its <c>identifier</c> when it has one and else on its <c>_id</c>,
+    /// as Nightscout identifies a v3 document.
+    /// </summary>
+    private static Profile? ReadProfile(JsonElement document)
+    {
+        var profile = NightscoutJsonBody.ReadObject<Profile>(document);
+        if (profile is not null
+            && document.TryGetProperty("identifier", out var identifier)
+            && identifier.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(identifier.GetString()))
+            profile.Id = identifier.GetString();
+
+        return profile;
+    }
+
+    /// <summary>
     /// Parse create request from JsonElement for Profile objects
     /// </summary>
     /// <param name="jsonElement">JsonElement containing profile data (single object or array)</param>
     /// <returns>Collection of Profile objects</returns>
-    private IEnumerable<Profile> ParseCreateRequestFromJsonElement(JsonElement jsonElement)
+    private List<Profile> ParseCreateRequestFromJsonElement(JsonElement jsonElement)
     {
         try
         {
-            return NightscoutJsonBody.ReadObjects<Profile>(jsonElement) ?? [];
+            return NightscoutJsonBody.ReadObjects(jsonElement, ReadProfile) ?? [];
         }
         catch (JsonException ex)
         {

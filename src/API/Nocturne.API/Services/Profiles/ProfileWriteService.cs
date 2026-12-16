@@ -108,7 +108,7 @@ public class ProfileWriteService : IProfileWriteService
         if (invalidated.Count > 0)
             await _events.OnDeletedAsync(null, cancellationToken);
 
-        return new BulkWrite<Profile>(profileList, 0)
+        return new BulkWrite<Profile>(profileList, result.SkippedDeleted)
         {
             Invalidated = invalidated,
         };
