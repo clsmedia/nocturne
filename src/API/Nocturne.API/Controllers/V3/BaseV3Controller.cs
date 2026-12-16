@@ -682,7 +682,6 @@ public abstract class BaseV3Controller<T> : ControllerBase
     /// without a <c>date</c> would be refused for it.
     /// </remarks>
     private static bool TakesFirstUploadTime(V3Collection collection, bool deduplication) =>
-        // Stryker disable once Equality : the other collections a create can match store a date and a utcOffset, so reading none changes nothing
         deduplication && collection == V3Collection.Profile;
 
     /// <summary>

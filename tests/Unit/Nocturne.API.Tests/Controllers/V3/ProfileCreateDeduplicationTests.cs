@@ -32,6 +32,9 @@ public class ProfileCreateDeduplicationTests
 
     public ProfileCreateDeduplicationTests()
     {
+        _projection
+            .Setup(p => p.GetProfileTombstonesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
         _writes
             .Setup(w => w.CreateProfilesAsync(It.IsAny<IEnumerable<Profile>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((IEnumerable<Profile> profiles, CancellationToken _) =>
@@ -220,18 +223,58 @@ public class ProfileCreateDeduplicationTests
         NothingWritten();
     }
 
-    [Fact]
-    public async Task A_create_the_write_refuses_for_a_deleted_id_answers_a_deduplication()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_create_of_a_deleted_id_is_decided_before_any_write(bool deletedByUser)
     {
-        _writes
-            .Setup(w => w.CreateProfilesAsync(It.IsAny<IEnumerable<Profile>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((IEnumerable<Profile> profiles, CancellationToken _) => new BulkWrite<Profile>([.. profiles], 3));
+        _projection
+            .Setup(p => p.GetProfileTombstonesAsync(Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new StoredTombstone("therapy_settings", Guid.CreateVersion7(), null, deletedByUser)]);
 
         var result = await Controller().CreateProfile(Json($$$"""{"_id":"{{{Id}}}","defaultProfile":"Default","created_at":"{{{CreatedAt}}}","store":{}}"""));
 
-        var response = result.Should().BeOfType<OkObjectResult>().Subject.Value.Should().BeOfType<V3CreateResponse>().Subject;
-        response.IsDeduplication.Should().BeTrue();
-        response.Identifier.Should().Be(Id);
+        if (deletedByUser)
+        {
+            var response = result.Should().BeOfType<OkObjectResult>().Subject.Value.Should().BeOfType<V3CreateResponse>().Subject;
+            response.IsDeduplication.Should().BeTrue();
+            response.Identifier.Should().Be(Id);
+            NothingWritten();
+        }
+        else
+        {
+            result.Should().BeOfType<CreatedAtActionResult>("a document the system deleted is written again");
+            _created.Should().ContainSingle();
+        }
+    }
+
+    [Fact]
+    public async Task A_dedup_that_writes_nothing_is_answered_as_a_put_of_the_same_body_is()
+    {
+        Stores();
+        _writes
+            .Setup(w => w.UpdateProfileAsync(Id, It.IsAny<Profile>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Profile?)null);
+        _projection
+            .Setup(p => p.GetProfileTombstonesAsync(Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+
+        var result = await Controller().CreateProfile(Json($$$"""{"_id":"{{{Id}}}","defaultProfile":"Default","created_at":"{{{CreatedAt}}}","store":{}}"""));
+
+        result.Should().BeOfType<ObjectResult>().Which.StatusCode.Should().Be(404);
+    }
+
+    [Theory]
+    [InlineData("""{"defaultProfile":"Default","store":{}}""", false)]
+    [InlineData("""{"_id":"5f1a2b3c4d5e6f7a8b9c0d1e","defaultProfile":"Default","store":{}}""", true)]
+    [InlineData("""{"defaultProfile":"Default","created_at":"2024-09-30T00:00:00.000Z","store":{}}""", true)]
+    public async Task Only_an_id_that_can_name_a_stored_profile_is_looked_up(string body, bool looksUp)
+    {
+        await Controller().CreateProfile(Json(body));
+
+        _projection.Verify(
+            p => p.GetProfileByIdAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()),
+            looksUp ? Times.Once : Times.Never);
     }
 
     [Fact]

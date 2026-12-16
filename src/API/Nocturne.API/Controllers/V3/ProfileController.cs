@@ -205,6 +205,7 @@ public class ProfileController : BaseV3Controller<Profile>
     /// <returns>The <see cref="V3CreateResponse"/> for one document; the created profiles for an array.</returns>
     /// <response code="200">The document replaced the stored profile its identifier names, or names a deleted one.</response>
     /// <response code="400">The document changes a field the client may not modify of the profile it replaces.</response>
+    /// <response code="422">The profile it replaces is read-only.</response>
     [HttpPost]
     [Authorize]
     [RequireScope(Scope.TherapyReadWrite)]
@@ -212,6 +213,7 @@ public class ProfileController : BaseV3Controller<Profile>
     [ProducesResponseType(typeof(V3CreateResponse), 201)]
     [ProducesResponseType(typeof(V3CreateResponse), 200)]
     [ProducesResponseType(typeof(V3ErrorResponse), 400)]
+    [ProducesResponseType(typeof(V3ErrorResponse), 422)]
     [ProducesResponseType(500)]
     [ErrorEnvelope]
     public async Task<ActionResult> CreateProfile(
@@ -230,6 +232,8 @@ public class ProfileController : BaseV3Controller<Profile>
             );
         }
 
+        var mintsId = profiles is [var only] && string.IsNullOrEmpty(only.Id) && MomentOf(only) is null;
+
         foreach (var profile in profiles)
         {
             // The identifier and created_at fills read these before the service purifies the record.
@@ -237,7 +241,8 @@ public class ProfileController : BaseV3Controller<Profile>
             ProcessProfileForCreation(profile);
         }
 
-        if (profileData.ValueKind == JsonValueKind.Object
+        if (!mintsId
+            && profileData.ValueKind == JsonValueKind.Object
             && profiles is [{ IsValid: not false } sent]
             && await DeduplicateAsync(profileData, sent, cancellationToken) is { } answer)
             return answer;
@@ -257,13 +262,7 @@ public class ProfileController : BaseV3Controller<Profile>
         if (createdProfiles.Invalidated is [var invalidated])
             return V3Deduplicated(invalidated.Id, srvModified: null);
 
-        // NIGHTSCOUT-COMPAT: Nightscout 15.0.9 replaces a deleted document and so brings it back. A document its
-        // user deleted is not brought back here (the same rule as the socket's dbAdd): the write is refused, and
-        // the answer is the deduplication Nightscout gives.
         var created = createdProfiles.First();
-        if (createdProfiles.SkippedDeleted > 0)
-            return V3Deduplicated(created.Id, srvModified: null);
-
         return V3Created(nameof(GetProfileById), created.Id);
     }
 
@@ -272,18 +271,28 @@ public class ProfileController : BaseV3Controller<Profile>
     /// of a change to a field the client may not modify, else the replace a PUT makes, answered as a
     /// deduplication. Null when the identifier names no profile, and the create goes on.
     /// </summary>
+    /// <remarks>
+    /// NIGHTSCOUT-COMPAT: Nightscout 15.0.9 replaces a deleted document and so brings it back. A document its user
+    /// deleted is not brought back here (the same rule as the socket's <c>dbAdd</c>): the answer is the deduplication
+    /// Nightscout gives, decided before the write so that none of the document is written. A document the system
+    /// deleted (an upload sent with <c>isValid: false</c>) is written again, as any create of it is.
+    /// </remarks>
     private async Task<ActionResult?> DeduplicateAsync(JsonElement body, Profile sent, CancellationToken ct)
     {
         var id = sent.Id!;
         if (await _projectionService.GetProfileByIdAsync(id, ct) is not { } stored)
-            return null;
+            return (await _projectionService.GetProfileTombstonesAsync(id, ct)).Any(tombstone => tombstone.DeletedByUser)
+                ? V3Deduplicated(id, srvModified: null)
+                : null;
 
         if (UnwrittenUpdateAnswer(
                 V3Collection.Profile, body, ToV3Document(stored, stored.Id), id, replace: true, deduplication: true) is { } refused)
             return refused;
 
         _documentProcessingService.PurifyDocument(sent);
-        await _writeService.UpdateProfileAsync(id, sent, ct);
+        if (await _writeService.UpdateProfileAsync(id, sent, ct) is null)
+            return await ProfileMissingAsync(id, ct);
+
         var current = await _projectionService.GetProfileByIdAsync(id, ct) ?? stored;
 
         return V3Deduplicated(stored.Id, current.SrvModified);
@@ -306,6 +315,7 @@ public class ProfileController : BaseV3Controller<Profile>
     [ProducesResponseType(typeof(V3ErrorResponse), 404)]
     [ProducesResponseType(410)]
     [ProducesResponseType(typeof(V3ErrorResponse), 400)]
+    [ProducesResponseType(typeof(V3ErrorResponse), 422)]
     [ProducesResponseType(500)]
     [ErrorEnvelope]
     public async Task<ActionResult> UpdateProfile(
@@ -418,34 +428,25 @@ public class ProfileController : BaseV3Controller<Profile>
     /// <c>defaultProfile</c>; the name narrows upstream's rule, so two profiles of one moment that name
     /// different defaults stay two documents. One naming no moment gets a fresh id.
     /// </summary>
-    private static string GenerateIdentifier(Profile profile)
-    {
-        DateTime? moment = UploaderTimestamp.TryParse(profile.CreatedAt, out var createdAt)
+    private static string GenerateIdentifier(Profile profile) =>
+        MomentOf(profile) is { } at
+            ? MongoObjectId.Derive($"v3/profile\0{IsoTimestamp.Format(at)}\0{profile.DefaultProfile}")
+            : MongoObjectId.NewObjectId();
+
+    /// <summary>The moment a profile names: its <c>created_at</c>, else its <c>date</c>; null when it names none.</summary>
+    private static DateTime? MomentOf(Profile profile) =>
+        UploaderTimestamp.TryParse(profile.CreatedAt, out var createdAt)
             ? createdAt.UtcDateTime
             : profile.Date is > 0 and var mills && mills <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds()
                 ? DateTimeOffset.FromUnixTimeMilliseconds(mills).UtcDateTime
                 : null;
 
-        return moment is { } at
-            ? MongoObjectId.Derive($"v3/profile\0{IsoTimestamp.Format(at)}\0{profile.DefaultProfile}")
-            : MongoObjectId.NewObjectId();
-    }
-
     /// <summary>
     /// A profile as its client sent it, keyed on its <c>identifier</c> when it has one and else on its <c>_id</c>,
     /// as Nightscout identifies a v3 document.
     /// </summary>
-    private static Profile? ReadProfile(JsonElement document)
-    {
-        var profile = NightscoutJsonBody.ReadObject<Profile>(document);
-        if (profile is not null
-            && document.TryGetProperty("identifier", out var identifier)
-            && identifier.ValueKind == JsonValueKind.String
-            && !string.IsNullOrWhiteSpace(identifier.GetString()))
-            profile.Id = identifier.GetString();
-
-        return profile;
-    }
+    private static Profile? ReadProfile(JsonElement document) =>
+        NightscoutJsonBody.ReadObject<Profile>(document, (profile, identifier) => profile.Id = identifier);
 
     /// <summary>
     /// Parse create request from JsonElement for Profile objects

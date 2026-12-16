@@ -105,14 +105,48 @@ public class V3ProfileCreateDeduplicationIntegrationTests : ApiIntegrationTestBa
     public async Task ACreateOfADeletedId_AnswersADeduplication_AndWritesNothing()
     {
         var client = CreateAuthenticatedClient();
-        (await client.PostAsJsonAsync("/api/v3/profile", Document("_id", "A"))).StatusCode.Should().Be(HttpStatusCode.Created);
+        (await client.PostAsJsonAsync("/api/v3/profile", Document("_id", "A", "B"))).StatusCode.Should().Be(HttpStatusCode.Created);
         (await client.DeleteAsync($"/api/v3/profile/{Id}")).StatusCode.Should().Be(HttpStatusCode.OK);
+        var defaultBefore = await DefaultsAsync(client);
 
-        var response = await client.PostAsJsonAsync("/api/v3/profile", Document("_id", "A"));
+        var response = await client.PostAsJsonAsync("/api/v3/profile", Document("_id", "A", "C"));
 
         response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
-        (await ReadAsync(response)).GetProperty("isDeduplication").GetBoolean().Should().BeTrue();
-        (await client.GetAsync($"/api/v3/profile/{Id}")).StatusCode.Should().Be(HttpStatusCode.Gone);
+        var answer = await ReadAsync(response);
+        answer.GetProperty("isDeduplication").GetBoolean().Should().BeTrue();
+        answer.GetProperty("identifier").GetString().Should().Be(Id);
+        (await client.GetAsync($"/api/v3/profile/{Id}")).StatusCode.Should().Be(HttpStatusCode.Gone, "the store the re-post added is not written");
         (await ReadAsync(await client.GetAsync("/api/v3/profile?limit=100"))).GetProperty("result").EnumerateArray().Should().BeEmpty();
+        (await DefaultsAsync(client)).Should().Be(defaultBefore);
+    }
+
+    [Fact]
+    public async Task ACreateOfADeletedId_DoesNotMoveTheDefaultProfileOfAnotherDocument()
+    {
+        var client = CreateAuthenticatedClient();
+        var other = new JsonObject
+        {
+            ["_id"] = Guid.NewGuid().ToString("N")[..24],
+            ["created_at"] = CreatedAt,
+            ["date"] = Date,
+            ["defaultProfile"] = "Other",
+            ["startDate"] = DateTimeOffset.UtcNow.AddHours(-3).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+            ["store"] = JsonSerializer.SerializeToNode(new Dictionary<string, object> { ["Other"] = StoreData(3) }),
+        };
+        (await client.PostAsJsonAsync("/api/v3/profile", other)).StatusCode.Should().Be(HttpStatusCode.Created);
+        (await client.PostAsJsonAsync("/api/v3/profile", Document("_id", "A"))).StatusCode.Should().Be(HttpStatusCode.Created);
+        (await client.DeleteAsync($"/api/v3/profile/{Id}")).StatusCode.Should().Be(HttpStatusCode.OK);
+        var defaultBefore = await DefaultsAsync(client);
+
+        (await client.PostAsJsonAsync("/api/v3/profile", Document("_id", "A"))).StatusCode.Should().Be(HttpStatusCode.OK);
+
+        (await DefaultsAsync(client)).Should().Be(defaultBefore);
+        defaultBefore.Should().Contain("Other");
+    }
+
+    private static async Task<string> DefaultsAsync(HttpClient client)
+    {
+        var listed = (await ReadAsync(await client.GetAsync("/api/v3/profile?limit=100"))).GetProperty("result").EnumerateArray();
+        return string.Join(",", listed.Select(d => d.GetProperty("identifier").GetString() + ":" + d.GetProperty("defaultProfile").GetString()));
     }
 }
