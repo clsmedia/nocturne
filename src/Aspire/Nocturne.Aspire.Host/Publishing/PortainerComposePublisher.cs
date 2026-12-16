@@ -42,37 +42,14 @@ public static class PortainerComposePublisherExtensions
                 var outputService = ctx.Services.GetRequiredService<IPipelineOutputService>();
                 var outputPath = outputService.GetOutputDirectory();
 
-                var entries = new List<EnvVarMetadataEntry>();
-
-                foreach (var name in await OptionalVariablesAsync(ctx.Model.Resources, ctx.CancellationToken))
-                    entries.Add(new(name, name, null, null) { Optional = true });
-
-                foreach (var resource in ctx.Model.Resources)
-                {
-                    var meta = resource.Annotations
-                        .OfType<EnvVarMetadataAnnotation>()
-                        .FirstOrDefault();
-                    if (meta is null) continue;
-
-                    var prefix = EnvVarName(resource);
-
-                    if (resource is ParameterResource)
-                    {
-                        entries.Add(new(prefix, meta.Label, meta.Description, meta.Default));
-                    }
-                    else
-                    {
-                        entries.Add(new($"{prefix}_IMAGE", meta.Label, meta.Description, meta.Default));
-                        if (meta.PortLabel is not null)
-                            entries.Add(new($"{prefix}_PORT", meta.PortLabel, null, null));
-                    }
-                }
+                var entries = await EnvVarMetadataEntriesAsync(ctx.Model.Resources, ctx.CancellationToken);
 
                 var json = JsonSerializer.Serialize(entries, new JsonSerializerOptions
                 {
                     WriteIndented = true,
                     PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
                     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+                    Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
                 });
                 await File.WriteAllTextAsync(
                     Path.Combine(outputPath, "env-metadata.json"),
@@ -155,6 +132,48 @@ public static class PortainerComposePublisherExtensions
                     HardenPostgresStartup(InlineInitScript(composeYaml, initScriptPath)),
                     caddyfilePath))),
             optionalVariables);
+
+    /// <summary>
+    /// The entries of <c>env-metadata.json</c>. A parameter the AppHost marks required is in the
+    /// required group, one it declares optional is in the optional group, and every other variable
+    /// is configuration. A generated secret is flagged, so its value is never written.
+    /// </summary>
+    internal static async Task<IReadOnlyList<EnvVarMetadataEntry>> EnvVarMetadataEntriesAsync(
+        IEnumerable<IResource> resources, CancellationToken cancellationToken)
+    {
+        var resourceList = resources.ToList();
+        var entries = new List<EnvVarMetadataEntry>();
+
+        foreach (var name in await OptionalVariablesAsync(resourceList, cancellationToken))
+            entries.Add(new(name, name, null, null, EnvVarGroup.Optional));
+
+        foreach (var resource in resourceList)
+        {
+            var meta = resource.Annotations.OfType<EnvVarMetadataAnnotation>().FirstOrDefault();
+            if (meta is null) continue;
+
+            var prefix = EnvVarName(resource);
+
+            if (resource is ParameterResource parameter)
+            {
+                entries.Add(new(
+                    prefix,
+                    meta.Label,
+                    meta.Description,
+                    meta.Default,
+                    meta.Required ? EnvVarGroup.Required : EnvVarGroup.Configuration,
+                    EnvVarMetadataAnnotation.IsGeneratedSecret(parameter) ? true : null));
+            }
+            else
+            {
+                entries.Add(new($"{prefix}_IMAGE", meta.Label, meta.Description, meta.Default, EnvVarGroup.Configuration));
+                if (meta.PortLabel is not null)
+                    entries.Add(new($"{prefix}_PORT", meta.PortLabel, null, null, EnvVarGroup.Configuration));
+            }
+        }
+
+        return entries;
+    }
 
     internal static string EnvVarName(IResource resource) => resource.Name.ToUpperInvariant().Replace("-", "_");
 

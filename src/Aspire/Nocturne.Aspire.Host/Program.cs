@@ -110,35 +110,43 @@ class Program
             ).WithPublishMetadata(
                 "PostgreSQL bootstrap username",
                 defaultValue: ServiceNames.Defaults.PostgresUsername);
+            // Stryker disable once String,Boolean : the AppHost entry point holds no unit-test seam; the regenerated bundles and ShippedBundleTests pin these descriptions and required flags
             var postgresPassword = builder.AddParameter(
                 ServiceNames.Parameters.PostgresPassword,
                 new GenerateParameterDefault { MinLength = 32, Special = false },
                 secret: true
             ).WithPublishMetadata(
                 "PostgreSQL bootstrap password",
-                "Used only at first container start to create runtime roles");
+                "Used only at first container start to create runtime roles",
+                required: true);
 
             // Non-bootstrap role passwords. The Postgres container's init script reads them via
             // env vars and creates nocturne_migrator, nocturne_app and nocturne_web at first
             // container start.
+            // Stryker disable once String,Boolean : the AppHost entry point holds no unit-test seam; the regenerated bundles and ShippedBundleTests pin these descriptions and required flags
             postgresMigratorPassword = builder.AddParameter(
                 ServiceNames.Parameters.PostgresMigratorPassword,
                 secret: true
             ).WithPublishMetadata(
                 "Migrator role password",
-                "Password for nocturne_migrator: owns the schema, runs EF migrations");
+                "Password for nocturne_migrator: owns the schema, runs EF migrations",
+                required: true);
+            // Stryker disable once String,Boolean : the AppHost entry point holds no unit-test seam; the regenerated bundles and ShippedBundleTests pin these descriptions and required flags
             postgresAppPassword = builder.AddParameter(
                 ServiceNames.Parameters.PostgresAppPassword,
                 secret: true
             ).WithPublishMetadata(
                 "App role password",
-                "Password for nocturne_app: runtime role, cannot bypass Row Level Security");
+                "Password for nocturne_app: runtime role, cannot bypass Row Level Security",
+                required: true);
+            // Stryker disable once String,Boolean : the AppHost entry point holds no unit-test seam; the regenerated bundles and ShippedBundleTests pin these descriptions and required flags
             postgresWebPassword = builder.AddParameter(
                 ServiceNames.Parameters.PostgresWebPassword,
                 secret: true
             ).WithPublishMetadata(
                 "Web role password",
-                "Password for nocturne_web: bot-framework state, cannot bypass Row Level Security");
+                "Password for nocturne_web: bot-framework state, cannot bypass Row Level Security",
+                required: true);
 
             // Container init lives in docs/postgres/container-init. Only
             // 00-init.sh is mounted into /docker-entrypoint-initdb.d so the
@@ -246,6 +254,7 @@ class Program
         // ------------------------------------------------------------------
         // Generated and kept in user secrets on first run; a value already set there wins. Publish
         // leaves it blank in the .env template.
+        // Stryker disable once String,Boolean : the AppHost entry point holds no unit-test seam; the regenerated bundles and ShippedBundleTests pin these descriptions and required flags
         var instanceKey = builder
             .AddParameter(
                 ServiceNames.Parameters.InstanceKey,
@@ -253,7 +262,8 @@ class Program
                 secret: true)
             .WithPublishMetadata(
                 "Instance key",
-                "Minimum 32 characters: used for JWT signing and service authentication");
+                "Minimum 32 characters: used for JWT signing and service authentication",
+                required: true);
 
         // Discord bot credentials. Optional — only required if Discord bot
         // features are enabled for a deployment. Empty-string defaults let
@@ -272,10 +282,12 @@ class Program
         // Production should set this to e.g. "nocturne.run" via user-secrets. Reaches the API and
         // SvelteKit as BASE_DOMAIN in publish mode only; run mode overrides it further down with a
         // value derived from the live gateway endpoint.
+        // Stryker disable once String,Boolean : the AppHost entry point holds no unit-test seam; the regenerated bundles and ShippedBundleTests pin these descriptions and required flags
         var baseDomain = builder.AddParameter("base-domain", "")
             .WithPublishMetadata(
                 "Base domain",
-                "The hostname tenant subdomains hang off, e.g. example.com or nocturne.example.com. At least two labels; not an IP address.");
+                "The hostname tenant subdomains hang off, e.g. example.com or nocturne.example.com. At least two labels; not an IP address.",
+                required: true);
 
         // CDN/proxy ranges the bundled Caddy will believe a client-address header from. Empty
         // means only the socket peer counts, which is right whenever Caddy is the outermost hop.
